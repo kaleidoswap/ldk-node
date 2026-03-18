@@ -22,8 +22,8 @@ pub(crate) mod store;
 mod unified;
 
 pub use bolt11::Bolt11Payment;
-pub(crate) use bolt12::NodeOffersMessageHandler;
 pub use bolt12::{Bolt12Payment, PayerProofOptions};
+pub(crate) use bolt12::{NodeOffersMessageHandler, PendingBolt12InvoiceContexts};
 pub use forwarding::{
 	ChannelForwardingStats, ChannelForwardingStatsPage, ChannelPairForwardingStats,
 	ChannelPairForwardingStatsId, ChannelPairForwardingStatsPage, ForwardedPaymentDetails,
