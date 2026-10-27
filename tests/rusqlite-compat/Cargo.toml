@@ -18,3 +18,9 @@ application-rusqlite = []
 ldk-node = { path = "../.." }
 rusqlite = "=0.40.2"
 tokio = { version = "1.39", features = ["macros", "rt"] }
+
+# Keep the accounting hooks and their public types on the same LDK release.
+[patch.crates-io]
+lightning = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "e855761efa42c9469cab6a565a98730ea948214c" }
+lightning-types = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "e855761efa42c9469cab6a565a98730ea948214c" }
+lightning-invoice = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "e855761efa42c9469cab6a565a98730ea948214c" }
