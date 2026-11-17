@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use crate::io::{
 	BDK_WALLET_ADDRESS_POOL_KEY, BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE,
 	BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE,
 };
-use crate::logger::{log_error, LdkLogger, Logger};
+use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::types::DynStore;
 
 /// The persisted derivation indices of the wallet's address pool.
@@ -42,6 +43,40 @@ struct AddressPoolRecord {
 impl_writeable_tlv_based!(AddressPoolRecord, {
 	(0, indices, required_vec),
 });
+
+/// How many blocks below the tip [`compact_local_chain`] keeps, regardless of whether a wallet
+/// transaction confirmed in them, so that reorgs are still detected against a dense chain.
+pub(crate) const LOCAL_CHAIN_RECENT_BLOCKS: u32 = 288;
+
+/// Drops the local-chain checkpoints the wallet does not need, returning how many were dropped.
+///
+/// Every chain update adds the blocks it saw to BDK's local chain and nothing ever removes them,
+/// so a long-lived wallet ends up with a checkpoint for nearly every block since its birthday.
+/// BDK looks checkpoints up by walking that list from the tip, once per anchor whenever it
+/// syncs or canonicalizes the transaction graph, which makes both scale with the product of the
+/// wallet's transaction count and its age.
+///
+/// A transaction only counts as confirmed while the block its anchor points to is in the local
+/// chain, so we keep the genesis block, the tip, the block of every anchor, and the last
+/// [`LOCAL_CHAIN_RECENT_BLOCKS`] blocks.
+pub(crate) fn compact_local_chain(change_set: &mut ChangeSet) -> usize {
+	let blocks = &mut change_set.local_chain.blocks;
+	let Some(tip_height) = blocks.iter().rev().find(|(_, hash)| hash.is_some()).map(|(h, _)| *h)
+	else {
+		return 0;
+	};
+	let recent_from = tip_height.saturating_sub(LOCAL_CHAIN_RECENT_BLOCKS);
+	let anchor_heights: BTreeSet<u32> =
+		change_set.tx_graph.anchors.iter().map(|(anchor, _)| anchor.block_id.height).collect();
+
+	let before = blocks.len();
+	// `None` entries only record removals and never add a checkpoint on load.
+	blocks.retain(|height, hash| {
+		hash.is_some()
+			&& (*height == 0 || *height >= recent_from || anchor_heights.contains(height))
+	});
+	before - blocks.len()
+}
 
 pub(crate) struct KVStoreWalletPersister {
 	latest_change_set: Option<ChangeSet>,
@@ -63,7 +98,7 @@ impl KVStoreWalletPersister {
 
 		let change_set_opt = read_bdk_wallet_change_set(&*self.kv_store, &*self.logger).await?;
 
-		let change_set = match change_set_opt {
+		let mut change_set = match change_set_opt {
 			Some(persisted_change_set) => persisted_change_set,
 			None => {
 				// BDK docs state: "The implementation must return all data currently stored in the
@@ -72,8 +107,45 @@ impl KVStoreWalletPersister {
 				ChangeSet::default()
 			},
 		};
+		self.compact_and_write_back(&mut change_set).await;
+
 		self.latest_change_set = Some(change_set.clone());
 		Ok(change_set)
+	}
+
+	/// Compacts the latest change set's local chain as loading does, so that the next wallet
+	/// loaded from this persister starts from the compacted chain, and returns how many
+	/// checkpoints the compacted chain holds. Returns `None` if we have not been initialized.
+	pub(crate) async fn compact_latest(&mut self) -> Option<usize> {
+		let mut change_set = self.latest_change_set.take()?;
+		self.compact_and_write_back(&mut change_set).await;
+		let kept = change_set.local_chain.blocks.len();
+		self.latest_change_set = Some(change_set);
+		Some(kept)
+	}
+
+	async fn compact_and_write_back(&self, change_set: &mut ChangeSet) {
+		let removed = compact_local_chain(change_set);
+		if removed == 0 {
+			return;
+		}
+		log_info!(
+			self.logger,
+			"Compacted the on-chain wallet's local chain: dropped {} checkpoints, kept {}.",
+			removed,
+			change_set.local_chain.blocks.len()
+		);
+		// The compacted chain is complete on its own, so failing to write it back only leaves the
+		// larger one in storage until the next chain update rewrites it.
+		if let Err(e) = write_bdk_wallet_local_chain(
+			&change_set.local_chain,
+			&*self.kv_store,
+			Arc::clone(&self.logger),
+		)
+		.await
+		{
+			log_error!(self.logger, "Failed to persist the compacted local chain: {}", e);
+		}
 	}
 
 	async fn persist_inner(
@@ -470,5 +542,116 @@ mod tests {
 		let mut reloaded_persister = KVStoreWalletPersister::new(store, logger);
 		let reloaded = AsyncWalletPersister::initialize(&mut reloaded_persister).await.unwrap();
 		assert_eq!(reloaded.locked_outpoints.outpoints.get(&outpoint), None);
+	}
+}
+
+#[cfg(test)]
+mod compaction_tests {
+	use std::sync::Arc;
+
+	use bdk_chain::local_chain::LocalChain;
+	use bdk_chain::{BlockId, ConfirmationBlockTime, Merge};
+	use bdk_wallet::{AsyncWalletPersister, ChangeSet, Wallet as BdkWallet};
+	use bitcoin::hashes::Hash;
+	use bitcoin::{BlockHash, Network, Txid};
+
+	use super::{compact_local_chain, KVStoreWalletPersister, LOCAL_CHAIN_RECENT_BLOCKS};
+	use crate::io::test_utils::InMemoryStore;
+	use crate::io::utils::read_bdk_wallet_local_chain;
+	use crate::logger::Logger;
+	use crate::types::{DynStore, DynStoreWrapper};
+
+	const EXTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
+	const INTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
+
+	fn hash(height: u32) -> BlockHash {
+		let mut bytes = [0u8; 32];
+		bytes[..4].copy_from_slice(&height.to_le_bytes());
+		bytes[31] = 1;
+		BlockHash::from_byte_array(bytes)
+	}
+
+	fn anchor(height: u32) -> ConfirmationBlockTime {
+		ConfirmationBlockTime {
+			block_id: BlockId { height, hash: hash(height) },
+			confirmation_time: u64::from(height),
+		}
+	}
+
+	fn change_set_with_chain(tip: u32, anchor_heights: &[u32]) -> ChangeSet {
+		let mut change_set = ChangeSet::default();
+		change_set.local_chain.blocks = (0..=tip).map(|h| (h, Some(hash(h)))).collect();
+		change_set.tx_graph.anchors = anchor_heights
+			.iter()
+			.map(|h| (anchor(*h), Txid::from_byte_array([*h as u8; 32])))
+			.collect();
+		change_set
+	}
+
+	#[test]
+	fn keeps_genesis_anchors_and_recent_blocks() {
+		let tip = 1_000;
+		let mut change_set = change_set_with_chain(tip, &[10, 500]);
+		change_set.local_chain.blocks.insert(tip + 5, None);
+
+		let removed = compact_local_chain(&mut change_set);
+
+		let kept: Vec<u32> = change_set.local_chain.blocks.keys().copied().collect();
+		let mut expected = vec![0, 10, 500];
+		expected.extend(tip - LOCAL_CHAIN_RECENT_BLOCKS..=tip);
+		assert_eq!(kept, expected);
+		assert_eq!(removed, tip as usize + 2 - expected.len());
+		assert!(change_set.local_chain.blocks.values().all(Option::is_some));
+
+		let chain = LocalChain::from_changeset(change_set.local_chain.clone()).unwrap();
+		assert_eq!(chain.tip().block_id(), BlockId { height: tip, hash: hash(tip) });
+		assert_eq!(chain.get(500).map(|cp| cp.hash()), Some(hash(500)));
+
+		// Compacting again is a no-op.
+		assert_eq!(compact_local_chain(&mut change_set), 0);
+	}
+
+	#[test]
+	fn short_chains_are_left_alone() {
+		let mut change_set = change_set_with_chain(LOCAL_CHAIN_RECENT_BLOCKS, &[]);
+		assert_eq!(compact_local_chain(&mut change_set), 0);
+		assert_eq!(compact_local_chain(&mut ChangeSet::default()), 0);
+	}
+
+	#[tokio::test]
+	async fn initialize_compacts_and_persists_the_local_chain() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let logger = Arc::new(Logger::new_log_facade());
+
+		// Persist a wallet whose local chain has a checkpoint for every block.
+		let mut persister = KVStoreWalletPersister::new(Arc::clone(&store), Arc::clone(&logger));
+		AsyncWalletPersister::initialize(&mut persister).await.unwrap();
+		let mut wallet = BdkWallet::create(EXTERNAL_DESCRIPTOR, INTERNAL_DESCRIPTOR)
+			.network(Network::Regtest)
+			.create_wallet_no_persist()
+			.unwrap();
+		let mut change_set = wallet.take_staged().unwrap();
+		let genesis = change_set.local_chain.blocks[&0].unwrap();
+		let mut long_chain = change_set_with_chain(2_000, &[42]);
+		long_chain.local_chain.blocks.insert(0, Some(genesis));
+		change_set.merge(long_chain);
+		persister.persist_changeset(change_set).await.unwrap();
+
+		let mut reloaded = KVStoreWalletPersister::new(Arc::clone(&store), Arc::clone(&logger));
+		let loaded = AsyncWalletPersister::initialize(&mut reloaded).await.unwrap();
+		assert_eq!(loaded.local_chain.blocks.len(), 2 + LOCAL_CHAIN_RECENT_BLOCKS as usize + 1);
+		assert_eq!(loaded.local_chain.blocks[&0], Some(genesis));
+		assert_eq!(loaded.local_chain.blocks[&42], Some(hash(42)));
+
+		// The compacted chain was written back, and the wallet loads from it.
+		let stored = read_bdk_wallet_local_chain(&*store, &logger).await.unwrap().unwrap();
+		assert_eq!(stored, loaded.local_chain);
+		let wallet = BdkWallet::load()
+			.descriptor(bdk_wallet::KeychainKind::External, Some(EXTERNAL_DESCRIPTOR))
+			.descriptor(bdk_wallet::KeychainKind::Internal, Some(INTERNAL_DESCRIPTOR))
+			.load_wallet_no_persist(loaded)
+			.unwrap()
+			.unwrap();
+		assert_eq!(wallet.latest_checkpoint().height(), 2_000);
 	}
 }

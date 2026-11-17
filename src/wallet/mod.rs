@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -178,6 +179,8 @@ impl AddressPool {
 pub(crate) struct Wallet {
 	// A BDK on-chain wallet.
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
+	// How many checkpoints the BDK wallet's local chain held after it was last compacted.
+	local_chain_compacted_len: AtomicUsize,
 	// External and internal signing keys are kept outside the BDK wallet.
 	signers: [SignersContainer; 2],
 	persister: tokio::sync::Mutex<KVStoreWalletPersister>,
@@ -214,11 +217,14 @@ impl Wallet {
 		channel_tx_facts_store: Arc<ChannelTxFactsStore>,
 	) -> Self {
 		let address_pool = Mutex::new(AddressPool::new(persisted_pool_indices, &wallet, &logger));
+		let local_chain_compacted_len =
+			AtomicUsize::new(wallet.local_chain().iter_checkpoints().count());
 		let inner = Mutex::new(wallet);
 		let persister = tokio::sync::Mutex::new(wallet_persister);
 		let address_pool_refill_lock = tokio::sync::Mutex::new(());
 		Self {
 			inner,
+			local_chain_compacted_len,
 			signers,
 			persister,
 			address_pool,
@@ -528,10 +534,15 @@ impl Wallet {
 	}
 
 	pub(crate) async fn apply_update(&self, update: impl Into<Update>) -> Result<(), Error> {
+		let mut update = update.into();
 		let mut locked_persister = self.persister.lock().await;
 		let pending_sends = self.pending_send_txids().await;
 		let events = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let local_tip_height = locked_wallet.latest_checkpoint().height();
+			if let Some(tip) = update.chain.take() {
+				update.chain = Some(thin_chain_update(tip, local_tip_height, &update.tx_update));
+			}
 			let applied = locked_wallet.events_helper(|wallet| {
 				wallet.apply_update(update)?;
 				Self::restore_evicted_sends(wallet, &pending_sends);
@@ -559,7 +570,99 @@ impl Wallet {
 			log_error!(self.logger, "Failed to persist wallet: {}", e);
 			Error::PersistenceFailed
 		})?;
+		self.compact_local_chain_if_grown(&mut locked_persister).await;
 		Ok(())
+	}
+
+	/// Compacts the BDK wallet's local chain once it has grown by
+	/// [`LOCAL_CHAIN_COMPACTION_INTERVAL`] checkpoints since it was last compacted.
+	///
+	/// Every chain update leaves at least its new tip in the local chain, so between restarts the
+	/// chain still grows by about one checkpoint per block, and BDK's checkpoint lookups, which
+	/// walk the chain from its tip once per anchor on every sync, slow down with it (see
+	/// [`persist::compact_local_chain`]). BDK cannot drop checkpoints from a live wallet, so we
+	/// compact the persisted state and swap in a wallet loaded from it, carrying over the
+	/// in-memory address reservations, which are not persisted, and any outpoint lock that has
+	/// not reached storage yet.
+	///
+	/// Must be called with the persister locked and nothing staged by the caller.
+	async fn compact_local_chain_if_grown(&self, persister: &mut KVStoreWalletPersister) {
+		let (len, descriptor, change_descriptor) = {
+			let locked_wallet = self.inner.lock().expect("lock");
+			(
+				locked_wallet.local_chain().iter_checkpoints().count(),
+				locked_wallet.public_descriptor(KeychainKind::External).clone(),
+				locked_wallet.public_descriptor(KeychainKind::Internal).clone(),
+			)
+		};
+		let compacted_len = self.local_chain_compacted_len.load(Ordering::Relaxed);
+		if len < compacted_len.saturating_add(LOCAL_CHAIN_COMPACTION_INTERVAL) {
+			return;
+		}
+
+		let Some(kept) = persister.compact_latest().await else {
+			return;
+		};
+		if kept >= len {
+			self.local_chain_compacted_len.store(len, Ordering::Relaxed);
+			return;
+		}
+
+		let reloaded = bdk_wallet::Wallet::load()
+			.descriptor(KeychainKind::External, Some(descriptor))
+			.descriptor(KeychainKind::Internal, Some(change_descriptor))
+			.check_network(self.config.network)
+			.load_wallet_async(persister)
+			.await;
+		let mut reloaded = match reloaded {
+			Ok(Some(reloaded)) => reloaded,
+			Ok(None) => {
+				log_error!(self.logger, "Failed to reload the compacted on-chain wallet: no data");
+				return;
+			},
+			Err(e) => {
+				log_error!(self.logger, "Failed to reload the compacted on-chain wallet: {}", e);
+				return;
+			},
+		};
+
+		let mut locked_wallet = self.inner.lock().expect("lock");
+		if locked_wallet.staged().is_some_and(|staged| !bdk_chain::Merge::is_empty(staged)) {
+			// Changes staged meanwhile are not in the persisted state we loaded from. Keep the
+			// live wallet; the next update retries.
+			log_debug!(
+				self.logger,
+				"Deferring the local chain compaction: the on-chain wallet has staged changes"
+			);
+			return;
+		}
+		// Persisted locks are already in the reloaded wallet; a lock whose write failed is staged
+		// again here and goes out with the next persist.
+		for outpoint in locked_wallet.list_locked_outpoints().collect::<Vec<_>>() {
+			reloaded.lock_outpoint(outpoint);
+		}
+		// Addresses reserved with `mark_used` are marked in memory only.
+		for keychain in [KeychainKind::External, KeychainKind::Internal] {
+			let live_unused: HashSet<u32> =
+				locked_wallet.list_unused_addresses(keychain).map(|info| info.index).collect();
+			let reserved: Vec<u32> = reloaded
+				.list_unused_addresses(keychain)
+				.map(|info| info.index)
+				.filter(|index| !live_unused.contains(index))
+				.collect();
+			for index in reserved {
+				reloaded.mark_used(keychain, index);
+			}
+		}
+		let reloaded_len = reloaded.local_chain().iter_checkpoints().count();
+		*locked_wallet = reloaded;
+		self.local_chain_compacted_len.store(reloaded_len, Ordering::Relaxed);
+		log_info!(
+			self.logger,
+			"Reloaded the on-chain wallet with its compacted local chain: {} checkpoints, was {}.",
+			reloaded_len,
+			len
+		);
 	}
 
 	/// The transactions of this node's own on-chain sends that have yet to confirm, each with the
@@ -4675,6 +4778,7 @@ impl Listen for Wallet {
 				log_error!(self.logger, "Failed to persist on-chain wallet: {}", e);
 				return;
 			}
+			self.compact_local_chain_if_grown(&mut locked_persister).await;
 		});
 	}
 
@@ -4921,6 +5025,123 @@ fn ldk_to_bdk_satisfaction_weight(ldk_satisfaction_weight: u64) -> Weight {
 		ldk_satisfaction_weight
 			.saturating_sub(EMPTY_SCRIPT_SIG_WEIGHT + EMPTY_WITNESS_COUNT_WEIGHT),
 	)
+}
+
+/// How many checkpoints the local chain may gain before
+/// [`Wallet::compact_local_chain_if_grown`] compacts it again.
+const LOCAL_CHAIN_COMPACTION_INTERVAL: usize = persist::LOCAL_CHAIN_RECENT_BLOCKS as usize;
+
+/// Drops the blocks of a chain update that lie above our local tip but that the wallet does not
+/// need: anything that is neither the new tip nor the block of an anchor in the update.
+///
+/// Chain sources add the most recent blocks they saw to every update, so applying them as-is
+/// grows the local chain by every block, and BDK's checkpoint lookups walk that chain linearly
+/// (see [`persist::compact_local_chain`]). Blocks at or below our tip are left alone, so the
+/// update still meets the local chain at the same point of agreement and still carries any
+/// conflicting (reorged) blocks.
+fn thin_chain_update(
+	update_tip: bdk_chain::CheckPoint, local_tip_height: u32,
+	tx_update: &bdk_chain::TxUpdate<bdk_chain::ConfirmationBlockTime>,
+) -> bdk_chain::CheckPoint {
+	if update_tip.height() <= local_tip_height {
+		return update_tip;
+	}
+	let anchor_heights: HashSet<u32> =
+		tx_update.anchors.iter().map(|(anchor, _)| anchor.block_id.height).collect();
+
+	let mut kept = Vec::new();
+	let mut base = None;
+	for cp in update_tip.iter() {
+		if cp.height() <= local_tip_height {
+			base = Some(cp);
+			break;
+		}
+		if cp.height() == update_tip.height() || anchor_heights.contains(&cp.height()) {
+			kept.push(cp.block_id());
+		}
+	}
+	match base {
+		Some(base) => base.extend(kept.into_iter().rev()).unwrap_or(update_tip),
+		None => update_tip,
+	}
+}
+
+#[cfg(test)]
+mod thin_chain_update_tests {
+	use bdk_chain::local_chain::LocalChain;
+	use bdk_chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
+	use bitcoin::hashes::Hash;
+	use bitcoin::{BlockHash, Txid};
+
+	use super::thin_chain_update;
+
+	fn block(height: u32, fork: u8) -> BlockId {
+		let mut bytes = [0u8; 32];
+		bytes[..4].copy_from_slice(&height.to_le_bytes());
+		bytes[31] = fork;
+		BlockId { height, hash: BlockHash::from_byte_array(bytes) }
+	}
+
+	fn chain(heights: impl IntoIterator<Item = u32>, fork: u8) -> CheckPoint {
+		CheckPoint::from_block_ids(heights.into_iter().map(|h| block(h, fork))).unwrap()
+	}
+
+	fn anchored_at(heights: &[u32]) -> TxUpdate<ConfirmationBlockTime> {
+		let mut tx_update = TxUpdate::default();
+		for (i, height) in heights.iter().enumerate() {
+			let anchor =
+				ConfirmationBlockTime { block_id: block(*height, 0), confirmation_time: 0 };
+			tx_update.anchors.insert((anchor, Txid::from_byte_array([i as u8; 32])));
+		}
+		tx_update
+	}
+
+	fn heights(cp: &CheckPoint) -> Vec<u32> {
+		let mut heights: Vec<u32> = cp.iter().map(|cp| cp.height()).collect();
+		heights.reverse();
+		heights
+	}
+
+	#[test]
+	fn keeps_only_the_tip_and_anchors_above_the_local_tip() {
+		let mut local = LocalChain::from_tip(chain(0..=100, 0)).unwrap();
+		// Like Esplora's, the update is built on top of our own chain.
+		let update = local.tip().extend((101..=120).map(|h| block(h, 0))).unwrap();
+
+		let thinned = thin_chain_update(update, 100, &anchored_at(&[90, 110]));
+
+		assert_eq!(heights(&thinned)[99..], [99, 100, 110, 120]);
+		local.apply_update(thinned).unwrap();
+		assert_eq!(local.tip().block_id(), block(120, 0));
+		assert_eq!(local.get(110).map(|cp| cp.block_id()), Some(block(110, 0)));
+		assert!(local.get(115).is_none());
+	}
+
+	#[test]
+	fn keeps_conflicting_blocks_at_or_below_the_local_tip() {
+		let mut local = LocalChain::from_tip(chain(0..=100, 0)).unwrap();
+		// A reorg replacing blocks 99 and 100, then extending to 110.
+		let update = chain(0..=98, 0)
+			.extend((99..=100).map(|h| block(h, 1)))
+			.unwrap()
+			.extend((101..=110).map(|h| block(h, 1)))
+			.unwrap();
+
+		let thinned = thin_chain_update(update, 100, &TxUpdate::default());
+
+		assert_eq!(heights(&thinned)[97..], [97, 98, 99, 100, 110]);
+		local.apply_update(thinned).unwrap();
+		assert_eq!(local.tip().block_id(), block(110, 1));
+		assert_eq!(local.get(99).map(|cp| cp.block_id()), Some(block(99, 1)));
+		assert_eq!(local.get(100).map(|cp| cp.block_id()), Some(block(100, 1)));
+	}
+
+	#[test]
+	fn leaves_updates_that_do_not_extend_the_local_tip_unchanged() {
+		let update = chain(0..=100, 0);
+		let thinned = thin_chain_update(update.clone(), 100, &TxUpdate::default());
+		assert_eq!(heights(&thinned), heights(&update));
+	}
 }
 
 #[cfg(all(test, feature = "chain-esplora"))]
@@ -13729,6 +13950,63 @@ mod tests {
 			selection.confirmed_utxos.iter().map(|utxo| utxo.outpoint()).collect();
 		assert_eq!(selected, vec![coin_outpoint]);
 		assert!(none_locked(&wallet, &[oversized_outpoint]));
+	}
+
+	#[tokio::test]
+	async fn syncs_compact_a_growing_local_chain_without_a_restart() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
+		let funded_height = 1;
+		let locked = {
+			let mut locked_wallet = wallet.inner.lock().unwrap();
+			let outpoint = locked_wallet.list_unspent().next().unwrap().outpoint;
+			locked_wallet.lock_outpoint(outpoint);
+			outpoint
+		};
+		let balance_before = wallet.get_balances(0).unwrap();
+		let reserved = wallet.reserve_internal_address().await.unwrap();
+
+		// One sync per block, each adding only the new tip, as Esplora syncs do.
+		let blocks = 2 * LOCAL_CHAIN_COMPACTION_INTERVAL as u32 + 50;
+		for height in funded_height + 1..=funded_height + blocks {
+			let mut bytes = [0u8; 32];
+			bytes[..4].copy_from_slice(&height.to_le_bytes());
+			bytes[31] = 7;
+			let block = BlockId { height, hash: bitcoin::BlockHash::from_byte_array(bytes) };
+			let chain = wallet.inner.lock().unwrap().latest_checkpoint().push(block).unwrap();
+			wallet.apply_update(Update { chain: Some(chain), ..Default::default() }).await.unwrap();
+		}
+
+		let tip = funded_height + blocks;
+		{
+			let locked_wallet = wallet.inner.lock().unwrap();
+			let len = locked_wallet.local_chain().iter_checkpoints().count();
+			assert!(
+				len < LOCAL_CHAIN_COMPACTION_INTERVAL * 2,
+				"local chain kept {} checkpoints",
+				len
+			);
+			assert_eq!(locked_wallet.latest_checkpoint().height(), tip);
+			assert!(locked_wallet.local_chain().get(funded_height).is_some());
+			// The outpoint lock and the in-memory address reservation survive the swap.
+			assert!(locked_wallet.is_outpoint_locked(locked));
+			assert!(locked_wallet
+				.list_unused_addresses(KeychainKind::Internal)
+				.all(|info| info.address != reserved));
+		}
+		assert_eq!(wallet.get_balances(0).unwrap(), balance_before);
+		assert_ne!(wallet.reserve_internal_address().await.unwrap(), reserved);
+
+		// What a restart loads is the compacted chain, at the same tip.
+		let logger = Logger::new_log_facade();
+		let persisted =
+			crate::io::utils::read_bdk_wallet_local_chain(&*store, &logger).await.unwrap().unwrap();
+		assert!(persisted.blocks.len() < LOCAL_CHAIN_COMPACTION_INTERVAL * 2);
+		let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+		assert_eq!(reloaded.inner.lock().unwrap().latest_checkpoint().height(), tip);
+		// Outpoint locks are persisted on this line, so the whole balance carries over.
+		assert_eq!(reloaded.get_balances(0).unwrap(), balance_before);
 	}
 
 	/// See `a_funding_transaction_that_fails_to_persist_holds_no_locks`.
