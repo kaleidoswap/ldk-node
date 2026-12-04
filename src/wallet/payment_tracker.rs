@@ -13,6 +13,8 @@ use lightning::ln::types::ChannelId;
 use crate::data_store::StorableObject;
 use crate::payment::store::Channel;
 
+pub(crate) mod legacy;
+
 /// One candidate transaction in an interactive-funding (splice) RBF history, holding this node's
 /// share of the funding amount and fee for that candidate. Both are `None` for a candidate this
 /// node did not contribute to — e.g. a counterparty-initiated round before our `splice_in` joined

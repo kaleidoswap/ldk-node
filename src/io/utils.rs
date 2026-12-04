@@ -301,7 +301,15 @@ where
 	L: Deref,
 	L::Target: LdkLogger,
 {
-	read_objects_internal(kv_store, primary_namespace, secondary_namespace, None, logger).await
+	read_objects_with(
+		kv_store,
+		primary_namespace,
+		secondary_namespace,
+		None,
+		logger,
+		|_, mut bytes| T::read(&mut bytes),
+	)
+	.await
 }
 
 /// Reads the `num_objects` most recently created objects of type `T` from the given namespace,
@@ -317,12 +325,13 @@ where
 	L: Deref,
 	L::Target: LdkLogger,
 {
-	read_objects_internal(
+	read_objects_with(
 		kv_store,
 		primary_namespace,
 		secondary_namespace,
 		Some(num_objects),
 		logger,
+		|_, mut bytes| T::read(&mut bytes),
 	)
 	.await
 }
@@ -334,12 +343,12 @@ where
 /// take the keys from [`PaginatedKVStore::list_paginated`] rather than [`KVStore::list`], because
 /// the latter is documented to return them in arbitrary order, which would make "the newest
 /// `num_objects`" meaningless.
-async fn read_objects_internal<T, L>(
+pub(crate) async fn read_objects_with<T, L>(
 	kv_store: &DynStore, primary_namespace: &str, secondary_namespace: &str,
 	num_objects: Option<NonZeroUsize>, logger: L,
+	mut decode: impl FnMut(&str, &[u8]) -> Result<T, DecodeError>,
 ) -> Result<Vec<T>, std::io::Error>
 where
-	T: Readable,
 	L: Deref,
 	L::Target: LdkLogger,
 {
@@ -402,13 +411,19 @@ where
 		primary_namespace,
 		secondary_namespace,
 		reads,
-		|idx, _key, read_res| -> Result<(), std::io::Error> {
+		|idx, key, read_res| -> Result<(), std::io::Error> {
 			let reader = read_res.map_err(|e| {
 				log_error!(logger, "Failed to read {}: {}", type_name, e);
 				std::io::Error::from(e)
 			})?;
-			let object = T::read(&mut &*reader).map_err(|e| {
-				log_error!(logger, "Failed to deserialize {}: {}", type_name, e);
+			let object = decode(&key, &reader).map_err(|e| {
+				log_error!(
+					logger,
+					"Failed to deserialize {} at {}: {}",
+					type_name,
+					PrintableString(&key),
+					e
+				);
 				std::io::Error::new(
 					std::io::ErrorKind::InvalidData,
 					format!("Failed to deserialize {}", type_name),
