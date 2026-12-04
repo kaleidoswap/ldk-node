@@ -197,6 +197,39 @@ impl UnifiedPayment {
 		&self, uri_str: &str, amount_msat: Option<u64>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<UnifiedPaymentResult, Error> {
+		self.send_with_bolt12_registration(uri_str, amount_msat, route_parameters, || |_| {}).await
+	}
+}
+
+impl UnifiedPayment {
+	/// Sends a unified payment, allowing a manual BOLT 12 invoice handler to associate each
+	/// successful offer request with the returned payment ID before processing its invoice.
+	///
+	/// For each BOLT 12 attempt, `begin_registration` returns a callback that may hold a guard
+	/// shared with the invoice handler. The callback receives the ID on success and is dropped
+	/// without being called on error. The attempt and callback run synchronously. URI resolution,
+	/// BOLT 11 and on-chain payments run outside this registration scope.
+	///
+	/// Payment methods, their order, and fallback rules are the same as for [`Self::send`].
+	///
+	/// ```
+	/// # use ldk_node::{lightning::ln::channelmanager::PaymentId, payment::UnifiedPayment};
+	/// # use std::{collections::HashSet, sync::Mutex};
+	/// # async fn example(handler: &UnifiedPayment, uri: &str, authorized: &Mutex<HashSet<PaymentId>>) {
+	/// let payment = handler.send_with_bolt12_registration(uri, None, None, || {
+	///     let mut ids = authorized.lock().expect("lock");
+	///     move |id| { ids.insert(id); }
+	/// });
+	/// # fn is_send(_: &impl Send) {}
+	/// # is_send(&payment);
+	/// let result = payment.await;
+	/// # }
+	/// ```
+	pub async fn send_with_bolt12_registration<Register: FnOnce(PaymentId)>(
+		&self, uri_str: &str, amount_msat: Option<u64>,
+		route_parameters: Option<RouteParametersConfig>,
+		mut begin_registration: impl FnMut() -> Register,
+	) -> Result<UnifiedPaymentResult, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -301,6 +334,7 @@ impl UnifiedPayment {
 						}
 					};
 
+					let register = begin_registration();
 					let payment_result = if let Ok(hrn) = HumanReadableName::from_encoded(uri_str) {
 						let hrn = maybe_wrap(hrn.clone());
 						if !*self.is_running.read().expect("lock") {
@@ -329,6 +363,7 @@ impl UnifiedPayment {
 
 					match payment_result {
 						Ok(payment_id) => {
+							register(payment_id);
 							return Ok(UnifiedPaymentResult::Bolt12 { payment_id });
 						},
 						// A duplicate payment already exists, so falling back to the
