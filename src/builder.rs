@@ -114,6 +114,7 @@ use crate::types::{
 	DynStoreWrapper, GossipSync, Graph, KeysManager, MessageRouter, OnchainPaymentTracker,
 	OnionMessenger, PaymentStore, PeerManager,
 };
+use crate::wallet::payment_tracker::legacy::load_tracked_payments;
 use crate::wallet::persist::{read_address_pool, KVStoreWalletPersister};
 use crate::wallet::provenance::NodeChannelLiveness;
 use crate::wallet::Wallet;
@@ -1618,12 +1619,7 @@ fn build_with_store_internal(
 				Arc::clone(&logger_ref),
 			),
 			read_node_metrics(&*kv_store_ref, Arc::clone(&logger_ref)),
-			read_all_objects(
-				&*kv_store_ref,
-				ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
-				ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE,
-				Arc::clone(&logger_ref),
-			),
+			load_tracked_payments(&*kv_store_ref, &*logger_ref),
 			read_n_objects(
 				&*kv_store_ref,
 				CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
