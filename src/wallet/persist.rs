@@ -107,29 +107,45 @@ impl KVStoreWalletPersister {
 				ChangeSet::default()
 			},
 		};
-		let removed = compact_local_chain(&mut change_set);
-		if removed > 0 {
-			log_info!(
-				self.logger,
-				"Compacted the on-chain wallet's local chain: dropped {} checkpoints, kept {}.",
-				removed,
-				change_set.local_chain.blocks.len()
-			);
-			// The compacted chain is complete on its own, so failing to write it back only
-			// leaves the larger one in storage until the next chain update rewrites it.
-			if let Err(e) = write_bdk_wallet_local_chain(
-				&change_set.local_chain,
-				&*self.kv_store,
-				Arc::clone(&self.logger),
-			)
-			.await
-			{
-				log_error!(self.logger, "Failed to persist the compacted local chain: {}", e);
-			}
-		}
+		self.compact_and_write_back(&mut change_set).await;
 
 		self.latest_change_set = Some(change_set.clone());
 		Ok(change_set)
+	}
+
+	/// Compacts the latest change set's local chain as loading does, so that the next wallet
+	/// loaded from this persister starts from the compacted chain, and returns how many
+	/// checkpoints the compacted chain holds. Returns `None` if we have not been initialized.
+	pub(crate) async fn compact_latest(&mut self) -> Option<usize> {
+		let mut change_set = self.latest_change_set.take()?;
+		self.compact_and_write_back(&mut change_set).await;
+		let kept = change_set.local_chain.blocks.len();
+		self.latest_change_set = Some(change_set);
+		Some(kept)
+	}
+
+	async fn compact_and_write_back(&self, change_set: &mut ChangeSet) {
+		let removed = compact_local_chain(change_set);
+		if removed == 0 {
+			return;
+		}
+		log_info!(
+			self.logger,
+			"Compacted the on-chain wallet's local chain: dropped {} checkpoints, kept {}.",
+			removed,
+			change_set.local_chain.blocks.len()
+		);
+		// The compacted chain is complete on its own, so failing to write it back only leaves the
+		// larger one in storage until the next chain update rewrites it.
+		if let Err(e) = write_bdk_wallet_local_chain(
+			&change_set.local_chain,
+			&*self.kv_store,
+			Arc::clone(&self.logger),
+		)
+		.await
+		{
+			log_error!(self.logger, "Failed to persist the compacted local chain: {}", e);
+		}
 	}
 
 	async fn persist_inner(
