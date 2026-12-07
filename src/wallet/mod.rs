@@ -679,7 +679,7 @@ impl Wallet {
 	/// walk the chain from its tip once per anchor on every sync, slow down with it (see
 	/// [`persist::compact_local_chain`]). BDK cannot drop checkpoints from a live wallet, so we
 	/// compact the persisted state and swap in a wallet loaded from it, carrying over the
-	/// in-memory outpoint locks, which are not persisted.
+	/// in-memory outpoint locks and address reservations, which are not persisted.
 	///
 	/// Must be called with the persister locked and nothing staged by the caller.
 	async fn compact_local_chain_if_grown(&self, persister: &mut KVStoreWalletPersister) {
@@ -735,7 +735,20 @@ impl Wallet {
 		for outpoint in locked_wallet.list_locked_outpoints().collect::<Vec<_>>() {
 			reloaded.lock_outpoint(outpoint);
 		}
-		// The persister does not store outpoint locks, so their staged entries carry nothing.
+		// Addresses reserved with `mark_used` are marked in memory only, too.
+		for keychain in [KeychainKind::External, KeychainKind::Internal] {
+			let live_unused: HashSet<u32> =
+				locked_wallet.list_unused_addresses(keychain).map(|info| info.index).collect();
+			let reserved: Vec<u32> = reloaded
+				.list_unused_addresses(keychain)
+				.map(|info| info.index)
+				.filter(|index| !live_unused.contains(index))
+				.collect();
+			for index in reserved {
+				reloaded.mark_used(keychain, index);
+			}
+		}
+		// The persister stores neither, so their staged entries carry nothing.
 		reloaded.take_staged();
 		let reloaded_len = reloaded.local_chain().iter_checkpoints().count();
 		*locked_wallet = reloaded;
@@ -13623,6 +13636,7 @@ mod tests {
 			(locked_wallet.latest_checkpoint().height(), outpoint)
 		};
 		let balance_before = wallet.get_balances(0).unwrap();
+		let reserved = wallet.reserve_internal_address().await.unwrap();
 
 		// One sync per block, each adding only the new tip, as Esplora syncs do.
 		let blocks = 2 * LOCAL_CHAIN_COMPACTION_INTERVAL as u32 + 50;
@@ -13646,9 +13660,13 @@ mod tests {
 			);
 			assert_eq!(locked_wallet.latest_checkpoint().height(), tip);
 			assert!(locked_wallet.local_chain().get(funded_height).is_some());
-			// Outpoint locks live only in memory and survive the swap.
+			// Outpoint locks and address reservations live only in memory and survive the swap.
 			assert!(locked_wallet.is_outpoint_locked(locked));
+			assert!(locked_wallet
+				.list_unused_addresses(KeychainKind::Internal)
+				.all(|info| info.address != reserved));
 		}
+		assert_ne!(wallet.reserve_internal_address().await.unwrap(), reserved);
 		assert_eq!(wallet.get_balances(0).unwrap(), balance_before);
 
 		// What a restart loads is the compacted chain, at the same tip.
