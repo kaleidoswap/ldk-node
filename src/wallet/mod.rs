@@ -5,13 +5,13 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_chain::ChainPosition;
@@ -117,6 +117,15 @@ pub(crate) mod test_utils;
 
 pub(crate) const DUST_LIMIT_SATS: u64 = 546;
 
+/// How often an incremental sync still queries every revealed script, not only the ones that
+/// can still change. It catches a payment to an address that already received and spent
+/// everything, and a reorg that dropped a confirmed transaction of a script no longer watched.
+pub(crate) const REVEALED_SWEEP_INTERVAL_SECS: u64 = 30 * 60;
+
+/// How many of each keychain's most recently revealed scripts every incremental sync queries
+/// even after they received and spent everything, for a sender repeating a recent payment.
+const RECENT_SPKS_PER_KEYCHAIN: u32 = 50;
+
 /// The number of external addresses kept revealed, persisted, and ready for handout via
 /// [`Wallet::pop_pooled_address`] and [`Wallet::get_new_address`].
 ///
@@ -181,6 +190,9 @@ pub(crate) struct Wallet {
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
 	// How many checkpoints the BDK wallet's local chain held after it was last compacted.
 	local_chain_compacted_len: AtomicUsize,
+	// When the last incremental sync over every revealed script that succeeded started; `None`
+	// = not since start. Monotonic, so a wall clock stepping back cannot postpone a sweep.
+	last_revealed_sweep: Mutex<Option<Instant>>,
 	// External and internal signing keys are kept outside the BDK wallet.
 	signers: [SignersContainer; 2],
 	persister: tokio::sync::Mutex<KVStoreWalletPersister>,
@@ -225,6 +237,7 @@ impl Wallet {
 		Self {
 			inner,
 			local_chain_compacted_len,
+			last_revealed_sweep: Mutex::new(None),
 			signers,
 			persister,
 			address_pool,
@@ -504,8 +517,74 @@ impl Wallet {
 		now.max(latest_timestamp.saturating_add(1))
 	}
 
-	pub(crate) fn get_incremental_sync_request(&self) -> SyncRequest<(KeychainKind, u32)> {
-		self.inner.lock().expect("lock").start_sync_with_revealed_spks().build()
+	/// The scripts and transactions an incremental sync queries, and whether it is a sweep over
+	/// every revealed script.
+	///
+	/// A sweep runs on the first sync after start and then every
+	/// [`REVEALED_SWEEP_INTERVAL_SECS`]; it is what `start_sync_with_revealed_spks` asks for. In
+	/// between, only scripts that can still change are queried: those that never received
+	/// (deposit addresses waiting for funds, including ones reserved with `mark_used`), those
+	/// holding an unspent output, those of an unconfirmed transaction, and each keychain's most
+	/// recent [`RECENT_SPKS_PER_KEYCHAIN`]. On a wallet that revealed thousands of addresses
+	/// this is a small fraction of the requests.
+	pub(crate) fn get_incremental_sync_request(&self) -> (SyncRequest<(KeychainKind, u32)>, bool) {
+		let sweep = self.last_revealed_sweep.lock().expect("lock").map_or(true, |last| {
+			last.elapsed() >= Duration::from_secs(REVEALED_SWEEP_INTERVAL_SECS)
+		});
+		let locked_wallet = self.inner.lock().expect("lock");
+		if sweep {
+			return (locked_wallet.start_sync_with_revealed_spks().build(), true);
+		}
+		let chain = locked_wallet.local_chain();
+		let graph = locked_wallet.tx_graph();
+		let index = locked_wallet.spk_index();
+		let expected_spk_txids = graph
+			.list_expected_spk_txids(chain, chain.tip().block_id(), index, ..)
+			.collect::<Vec<_>>();
+		let mut wanted: BTreeSet<(KeychainKind, u32)> = BTreeSet::new();
+		// Outputs of canonical transactions only: a script whose only payment was replaced or
+		// dropped is still waiting for its funds.
+		let received: HashSet<(KeychainKind, u32)> =
+			locked_wallet.list_output().map(|o| (o.keychain, o.derivation_index)).collect();
+		for (keychain_index, _) in index.revealed_spks(..) {
+			if !received.contains(&keychain_index) {
+				wanted.insert(keychain_index);
+			}
+		}
+		for utxo in locked_wallet.list_unspent() {
+			wanted.insert((utxo.keychain, utxo.derivation_index));
+		}
+		// Every canonical transaction is "expected"; only an unconfirmed one can still change.
+		for (spk, txid) in &expected_spk_txids {
+			let unconfirmed =
+				locked_wallet.get_tx(*txid).map_or(false, |tx| !tx.chain_position.is_confirmed());
+			if let (true, Some(keychain_index)) = (unconfirmed, index.index_of_spk(spk.clone())) {
+				wanted.insert(*keychain_index);
+			}
+		}
+		for (keychain, last) in index.last_revealed_indices() {
+			let first = last.saturating_sub(RECENT_SPKS_PER_KEYCHAIN - 1);
+			wanted.extend((first..=last).map(|i| (keychain, i)));
+		}
+		let request = SyncRequest::builder()
+			.chain_tip(chain.tip())
+			.spks_with_indexes(
+				index
+					.revealed_spks(..)
+					.filter(|(keychain_index, _)| wanted.contains(keychain_index)),
+			)
+			.expected_spk_txids(expected_spk_txids)
+			.build();
+		(request, false)
+	}
+
+	/// Records that a sweep built by [`Self::get_incremental_sync_request`] that started at
+	/// `started_at` was applied, so the next sweep waits a full interval.
+	pub(crate) fn record_revealed_sweep(&self, started_at: Instant) {
+		let mut last = self.last_revealed_sweep.lock().expect("lock");
+		if last.map_or(true, |last| started_at > last) {
+			*last = Some(started_at);
+		}
 	}
 
 	pub(crate) fn get_cached_txs(&self) -> Vec<Arc<Transaction>> {
@@ -6575,6 +6654,150 @@ mod tests {
 			"the failed fill's indices must be re-derived, not skipped: {:?}",
 			indices
 		);
+	}
+
+	/// Applies `txs` confirmed in one new block on top of the wallet's tip.
+	async fn confirm_in_new_block(wallet: &Wallet, txs: Vec<Transaction>, hash_byte: u8) {
+		let tip = wallet.inner.lock().unwrap().latest_checkpoint().block_id();
+		let block_id = BlockId {
+			height: tip.height + 1,
+			hash: bitcoin::BlockHash::from_byte_array([hash_byte; 32]),
+		};
+		let mut tx_update = TxUpdate::default();
+		tx_update.anchors = txs
+			.iter()
+			.map(|tx| (ConfirmationBlockTime { block_id, confirmation_time: 1 }, tx.compute_txid()))
+			.collect();
+		tx_update.txs = txs.into_iter().map(Arc::new).collect();
+		let chain = CheckPoint::from_block_ids([tip, block_id]).unwrap();
+		wallet
+			.apply_update(Update { tx_update, chain: Some(chain), ..Default::default() })
+			.await
+			.unwrap();
+	}
+
+	/// The (keychain, index) of every script `request` queries.
+	fn requested_indices(
+		wallet: &Wallet, mut request: SyncRequest<(KeychainKind, u32)>,
+	) -> BTreeSet<(KeychainKind, u32)> {
+		let locked_wallet = wallet.inner.lock().unwrap();
+		request
+			.iter_spks_with_expected_txids()
+			.map(|spk| *locked_wallet.spk_index().index_of_spk(spk.spk).unwrap())
+			.collect()
+	}
+
+	// Between sweeps an incremental sync queried every revealed script, ~3,400 on one node
+	// every 10 s; scripts that received and spent everything are left to the periodic sweep.
+	#[tokio::test]
+	async fn incremental_sync_skips_spent_out_scripts_between_sweeps() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+
+		// External 0..79 each receive, then 0..39 spend everything in a confirmed transaction.
+		let funding = {
+			let mut locked_wallet = wallet.inner.lock().unwrap();
+			Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: bitcoin::absolute::LockTime::ZERO,
+				input: Vec::new(),
+				output: (0..80)
+					.map(|_| TxOut {
+						value: Amount::from_sat(10_000),
+						script_pubkey: locked_wallet
+							.reveal_next_address(KeychainKind::External)
+							.address
+							.script_pubkey(),
+					})
+					.collect(),
+			}
+		};
+		confirm_in_new_block(&wallet, vec![funding], 42).await;
+		let spend = {
+			let locked_wallet = wallet.inner.lock().unwrap();
+			let input = locked_wallet
+				.list_unspent()
+				.filter(|u| u.keychain == KeychainKind::External && u.derivation_index < 40)
+				.map(|u| bitcoin::TxIn { previous_output: u.outpoint, ..Default::default() })
+				.collect::<Vec<_>>();
+			assert_eq!(input.len(), 40);
+			Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: bitcoin::absolute::LockTime::ZERO,
+				input,
+				output: vec![TxOut {
+					value: Amount::from_sat(390_000),
+					script_pubkey: ScriptBuf::new_op_return([1u8; 4]),
+				}],
+			}
+		};
+		confirm_in_new_block(&wallet, vec![spend], 43).await;
+
+		// Reserved for a sweep, so marked used, but nothing paid it yet.
+		let reserved = wallet.reserve_internal_address().await.unwrap();
+		let reserved_index = *wallet
+			.inner
+			.lock()
+			.unwrap()
+			.spk_index()
+			.index_of_spk(reserved.script_pubkey())
+			.unwrap();
+		let revealed: BTreeSet<_> =
+			wallet.inner.lock().unwrap().spk_index().revealed_spks(..).map(|(i, _)| i).collect();
+
+		// The first sync after start sweeps every revealed script.
+		let (request, sweep) = wallet.get_incremental_sync_request();
+		assert!(sweep);
+		assert_eq!(requested_indices(&wallet, request), revealed);
+
+		// Until the next sweep is due, only scripts that can still change.
+		wallet.record_revealed_sweep(Instant::now());
+		let (request, sweep) = wallet.get_incremental_sync_request();
+		assert!(!sweep);
+		let requested = requested_indices(&wallet, request);
+		let last = wallet.inner.lock().unwrap().derivation_index(KeychainKind::External).unwrap();
+		let first_recent = last + 1 - RECENT_SPKS_PER_KEYCHAIN;
+		for index in 0..=last {
+			let spent_out = index < 40 && index < first_recent;
+			assert_eq!(
+				requested.contains(&(KeychainKind::External, index)),
+				!spent_out,
+				"external {index}"
+			);
+		}
+		assert!(requested.contains(&reserved_index));
+		assert!(requested.len() < revealed.len());
+
+		// An unconfirmed transaction paying a spent-out script brings it back.
+		let reuse = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: Vec::new(),
+			output: vec![TxOut {
+				value: Amount::from_sat(5_000),
+				script_pubkey: wallet
+					.inner
+					.lock()
+					.unwrap()
+					.peek_address(KeychainKind::External, 0)
+					.address
+					.script_pubkey(),
+			}],
+		};
+		let mut tx_update = TxUpdate::default();
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+		tx_update.seen_ats = [(reuse.compute_txid(), now)].into();
+		tx_update.txs = vec![Arc::new(reuse)];
+		wallet.apply_update(Update { tx_update, ..Default::default() }).await.unwrap();
+		let (request, _) = wallet.get_incremental_sync_request();
+		assert!(requested_indices(&wallet, request).contains(&(KeychainKind::External, 0)));
+
+		// Once the interval has passed, the next one sweeps again.
+		*wallet.last_revealed_sweep.lock().unwrap() =
+			Instant::now().checked_sub(Duration::from_secs(REVEALED_SWEEP_INTERVAL_SECS));
+		let (request, sweep) = wallet.get_incremental_sync_request();
+		assert!(sweep);
+		assert_eq!(requested_indices(&wallet, request), revealed);
 	}
 
 	#[tokio::test]

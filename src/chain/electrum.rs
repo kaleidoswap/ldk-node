@@ -164,8 +164,13 @@ impl ElectrumChainSource {
 
 		let cached_txs = onchain_wallet.get_cached_txs();
 
+		let mut revealed_sweep_started_at = None;
 		let res = if incremental_sync {
-			let incremental_sync_request = onchain_wallet.get_incremental_sync_request();
+			let started_at = Instant::now();
+			let (incremental_sync_request, sweep) = onchain_wallet.get_incremental_sync_request();
+			if sweep {
+				revealed_sweep_started_at = Some(started_at);
+			}
 			let incremental_sync_fut = electrum_client
 				.get_incremental_sync_wallet_update(incremental_sync_request, cached_txs);
 
@@ -195,6 +200,9 @@ impl ElectrumChainSource {
 
 		if forced_full_scan && res.is_ok() {
 			self.force_wallet_full_scan.store(false, Ordering::Release);
+		}
+		if let (Some(started_at), Ok(())) = (revealed_sweep_started_at, &res) {
+			onchain_wallet.record_revealed_sweep(started_at);
 		}
 		res
 	}
