@@ -555,10 +555,17 @@ impl Wallet {
 			wanted.insert((utxo.keychain, utxo.derivation_index));
 		}
 		// Every canonical transaction is "expected"; only an unconfirmed one can still change.
+		// One canonical pass: `Wallet::get_tx` canonicalizes the whole graph on every call.
+		let unconfirmed: HashSet<Txid> = locked_wallet
+			.transactions()
+			.filter(|tx| !tx.chain_position.is_confirmed())
+			.map(|tx| tx.tx_node.txid)
+			.collect();
 		for (spk, txid) in &expected_spk_txids {
-			let unconfirmed =
-				locked_wallet.get_tx(*txid).map_or(false, |tx| !tx.chain_position.is_confirmed());
-			if let (true, Some(keychain_index)) = (unconfirmed, index.index_of_spk(spk.clone())) {
+			if !unconfirmed.contains(txid) {
+				continue;
+			}
+			if let Some(keychain_index) = index.index_of_spk(spk.clone()) {
 				wanted.insert(*keychain_index);
 			}
 		}
@@ -6685,6 +6692,39 @@ mod tests {
 			.iter_spks_with_expected_txids()
 			.map(|spk| *locked_wallet.spk_index().index_of_spk(spk.spk).unwrap())
 			.collect()
+	}
+
+	// Building the request runs under the wallet lock every sync; a per-transaction canonical
+	// pass made it quadratic and stalled a node with a few thousand transactions.
+	#[tokio::test]
+	async fn narrowed_sync_request_stays_linear_in_wallet_transactions() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let txs: Vec<Transaction> = {
+			let mut locked_wallet = wallet.inner.lock().unwrap();
+			(0..600)
+				.map(|i| Transaction {
+					version: bitcoin::transaction::Version::TWO,
+					lock_time: bitcoin::absolute::LockTime::from_consensus(i),
+					input: Vec::new(),
+					output: vec![TxOut {
+						value: Amount::from_sat(10_000),
+						script_pubkey: locked_wallet
+							.reveal_next_address(KeychainKind::External)
+							.address
+							.script_pubkey(),
+					}],
+				})
+				.collect()
+		};
+		confirm_in_new_block(&wallet, txs, 42).await;
+		wallet.record_revealed_sweep(Instant::now());
+
+		let started = Instant::now();
+		let (_, sweep) = wallet.get_incremental_sync_request();
+		assert!(!sweep);
+		// ~60 ms in a debug build; the quadratic version took ~4 s.
+		assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
 	}
 
 	// Between sweeps an incremental sync queried every revealed script, ~3,400 on one node
