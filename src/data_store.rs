@@ -998,6 +998,13 @@ where
 
 	/// Applies `update` to the object stored under its id.
 	pub(crate) async fn update(&self, update: SO::Update) -> Result<DataStoreUpdateResult, Error> {
+		self.update_if(update, |_| true).await
+	}
+
+	/// Evaluate the guard and apply the update under the same mutation lock.
+	pub(crate) async fn update_if<F: FnOnce(&SO) -> bool>(
+		&self, update: SO::Update, predicate: F,
+	) -> Result<DataStoreUpdateResult, Error> {
 		let _guard = self.mutation_lock.write().await;
 		self.mutation_revision.fetch_add(1, Ordering::SeqCst);
 
@@ -1005,7 +1012,7 @@ where
 		let Some(mut updated_object) = self.lookup(&id).await? else {
 			return Ok(DataStoreUpdateResult::NotFound);
 		};
-		if !updated_object.update(update) {
+		if !predicate(&updated_object) || !updated_object.update(update) {
 			return Ok(DataStoreUpdateResult::Unchanged);
 		}
 
