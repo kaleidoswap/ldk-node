@@ -21,6 +21,6 @@ tokio = { version = "1.39", features = ["macros", "rt"] }
 
 # Keep the accounting hooks and their public types on the same LDK release.
 [patch.crates-io]
-lightning = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "e855761efa42c9469cab6a565a98730ea948214c" }
-lightning-types = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "e855761efa42c9469cab6a565a98730ea948214c" }
-lightning-invoice = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "e855761efa42c9469cab6a565a98730ea948214c" }
+lightning = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "26f622117fb90201d9db94cfa1ae09c3ee6a0796" }
+lightning-types = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "26f622117fb90201d9db94cfa1ae09c3ee6a0796" }
+lightning-invoice = { git = "https://github.com/kaleidoswap/rust-lightning", rev = "26f622117fb90201d9db94cfa1ae09c3ee6a0796" }

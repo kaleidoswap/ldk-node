@@ -21,13 +21,15 @@ use lightning::events::bump_transaction::BumpTransactionEvent;
 #[cfg(not(feature = "uniffi"))]
 use lightning::events::PaidBolt12Invoice;
 use lightning::events::{
-	ClosureReason, Event as LdkEvent, FundingInfo, InboundHTLCLocator as LdkInboundHtlcLocator,
+	ClosureReason, Event as LdkEvent, FundingInfo, HTLCHandlingFailureReason,
+	HTLCHandlingFailureType, InboundHTLCLocator as LdkInboundHtlcLocator,
 	NegotiationFailureReason as LdkNegotiationFailureReason,
 	OutboundHTLCLocator as LdkOutboundHtlcLocator, PaymentFailureReason, PaymentPurpose,
 	ReplayEvent,
 };
 use lightning::ln::channelmanager::{FailureCode, PaymentId, TrustedChannelFeatures};
 use lightning::ln::funding::FundingContribution;
+use lightning::ln::onion_utils::LocalHTLCFailureReason;
 use lightning::ln::types::ChannelId;
 use lightning::routing::gossip::NodeId;
 use lightning::sign::{EntropySource, SpendableOutputDescriptor};
@@ -1998,7 +2000,42 @@ where
 					prober.handle_background_probe_failed(&path, payment_id);
 				}
 			},
-			LdkEvent::HTLCHandlingFailed { failure_type, .. } => {
+			LdkEvent::HTLCHandlingFailed {
+				failure_type,
+				failure_reason,
+				expired_inbound_payment_id,
+				..
+			} => {
+				// Only LDK can tell that the entire claimable set expired before a claim.
+				// A hash can be retried, so never fall back to a hash-based lookup here.
+				if let (
+					HTLCHandlingFailureType::Receive { payment_hash },
+					Some(HTLCHandlingFailureReason::Local {
+						reason: LocalHTLCFailureReason::PaymentClaimBuffer,
+					}),
+					Some(id),
+				) = (&failure_type, failure_reason, expired_inbound_payment_id)
+				{
+					let update = PaymentDetailsUpdate {
+						status: Some(PaymentStatus::Failed),
+						..PaymentDetailsUpdate::new(id)
+					};
+					self.payment_store
+						.update_if(update, |payment| {
+							payment.direction == PaymentDirection::Inbound
+								&& payment.status == PaymentStatus::Pending
+								&& matches!(
+									&payment.kind,
+									PaymentKind::Bolt11 { hash, preimage: None, secret: Some(_), .. }
+										if hash == payment_hash
+								)
+						})
+						.await
+						.map_err(|e| {
+							log_error!(self.logger, "Failed to persist inbound expiration: {}", e);
+							ReplayEvent()
+						})?;
+				}
 				self.liquidity_source
 					.lsps2_service()
 					.handle_htlc_handling_failed(failure_type)
@@ -3420,8 +3457,8 @@ mod tests {
 		}
 	}
 
-	fn test_node_and_event_handler() -> (crate::Node, EventHandler<Arc<Logger>>) {
-		let mut builder = NodeBuilder::from_config(Config::default());
+	fn test_node_and_event_handler(config: Config) -> (crate::Node, EventHandler<Arc<Logger>>) {
+		let mut builder = NodeBuilder::from_config(config);
 		builder.set_log_facade_logger();
 		#[cfg(not(feature = "uniffi"))]
 		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
@@ -3463,6 +3500,121 @@ mod tests {
 	}
 
 	#[test]
+	fn inbound_expiry_only_fails_the_exact_pending_hold() {
+		let (node, handler) = test_node_and_event_handler(Config {
+			manually_handle_unknown_bolt11_payments: true,
+			..Config::default()
+		});
+		let hash = PaymentHash([8; 32]);
+		let secret = PaymentSecret([9; 32]);
+		let id = PaymentId([1; 32]);
+		let retry = PaymentId([2; 32]);
+		let reason =
+			HTLCHandlingFailureReason::Local { reason: LocalHTLCFailureReason::PaymentClaimBuffer };
+		let expiry = |payment_id, payment_hash, failure_reason| LdkEvent::HTLCHandlingFailed {
+			prev_channel_ids: vec![ChannelId([5; 32])],
+			failure_type: HTLCHandlingFailureType::Receive { payment_hash },
+			failure_reason,
+			expired_inbound_payment_id: payment_id,
+		};
+		node.runtime.block_on(async {
+			for attempt in [id, retry] {
+				let claimable = LdkEvent::PaymentClaimable {
+					receiver_node_id: None,
+					payment_hash: hash,
+					onion_fields: Some(RecipientOnionFields::secret_only(secret, 100_000)),
+					amount_msat: 100_000,
+					counterparty_skimmed_fee_msat: 0,
+					purpose: PaymentPurpose::Bolt11InvoicePayment {
+						payment_preimage: None,
+						payment_secret: secret,
+					},
+					receiving_channel_ids: Vec::new(),
+					claim_deadline: None,
+					payment_id: Some(attempt),
+				};
+				handler.handle_event(claimable).await.unwrap();
+				assert!(matches!(
+					node.event_queue.next_event(),
+					Some(Event::PaymentClaimable { .. })
+				));
+				node.event_queue.event_handled().await.unwrap();
+			}
+			for event in [
+				expiry(None, hash, Some(reason.clone())),
+				expiry(Some(id), PaymentHash([0; 32]), Some(reason.clone())),
+				expiry(Some(id), hash, None),
+				expiry(Some(id), hash, Some(HTLCHandlingFailureReason::Downstream)),
+				expiry(Some(PaymentId([3; 32])), hash, Some(reason.clone())),
+			] {
+				handler.handle_event(event).await.unwrap();
+				let payment = node.payment_store.get(&id).await.unwrap().unwrap();
+				assert_eq!(payment.status, PaymentStatus::Pending);
+			}
+			for _ in 0..2 {
+				handler.handle_event(expiry(Some(id), hash, Some(reason.clone()))).await.unwrap();
+				let expired = node.payment_store.get(&id).await.unwrap().unwrap();
+				let other = node.payment_store.get(&retry).await.unwrap().unwrap();
+				assert_eq!(expired.status, PaymentStatus::Failed);
+				assert_eq!(other.status, PaymentStatus::Pending);
+			}
+			assert!(node.event_queue.next_event().is_none());
+			// Read through the restart path, bypassing the payment cache.
+			let stored = crate::io::utils::read_n_objects::<PaymentDetails, _>(
+				&*node.kv_store,
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+				crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+				crate::config::PAYMENT_CACHE_WARMUP_COUNT,
+				Arc::clone(&node.logger),
+			)
+			.await
+			.unwrap();
+			assert_eq!(stored.len(), 2);
+			let status = |key| stored.iter().find(|p| p.id == key).unwrap().status;
+			assert_eq!(status(id), PaymentStatus::Failed);
+			assert_eq!(status(retry), PaymentStatus::Pending);
+		});
+	}
+
+	#[test]
+	fn inbound_expiry_preserves_settled_outbound_and_preimage_records() {
+		let (node, handler) = test_node_and_event_handler(Config::default());
+		let hash = PaymentHash([8; 32]);
+		let pending = PaymentStatus::Pending;
+		let inbound = PaymentDirection::Inbound;
+		let secret = Some(PaymentSecret([9; 32]));
+		let cases = [
+			(inbound, PaymentStatus::Succeeded, None, secret),
+			(PaymentDirection::Outbound, pending, None, secret),
+			(inbound, pending, Some(PaymentPreimage([7; 32])), secret),
+			(inbound, pending, None, None),
+		];
+		node.runtime.block_on(async {
+			for (i, (direction, status, preimage, secret)) in cases.into_iter().enumerate() {
+				let id = PaymentId([i as u8; 32]);
+				let kind = PaymentKind::Bolt11 {
+					hash,
+					preimage,
+					secret,
+					counterparty_skimmed_fee_msat: None,
+				};
+				let payment = PaymentDetails::new(id, kind, Some(100_000), None, direction, status);
+				node.payment_store.insert(payment.clone()).await.unwrap();
+				let event = LdkEvent::HTLCHandlingFailed {
+					prev_channel_ids: vec![ChannelId([5; 32])],
+					failure_type: HTLCHandlingFailureType::Receive { payment_hash: hash },
+					failure_reason: Some(HTLCHandlingFailureReason::Local {
+						reason: LocalHTLCFailureReason::PaymentClaimBuffer,
+					}),
+					expired_inbound_payment_id: Some(id),
+				};
+				handler.handle_event(event).await.unwrap();
+				assert_eq!(node.payment_store.get(&id).await.unwrap().unwrap(), payment);
+			}
+		});
+	}
+
+	#[test]
 	fn claimable_payment_is_refused_unless_withheld_fee_is_allowed() {
 		const MAX_TOTAL_OPENING_FEE_MSAT: u64 = 2_000;
 		let allowing_metadata = PaymentMetadata {
@@ -3475,7 +3627,7 @@ mod tests {
 		}
 		.encode();
 
-		let (node, event_handler) = test_node_and_event_handler();
+		let (node, event_handler) = test_node_and_event_handler(Config::default());
 
 		// Each payment awaits a manual claim, so that one passing the fee check is surfaced as
 		// claimable without `ChannelManager` having to know its HTLCs.
