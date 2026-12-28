@@ -1832,6 +1832,9 @@ where
 							return Err(ReplayEvent());
 						}
 					},
+					Ok(DataStoreUpdateResult::PredicateFailed) => {
+						debug_assert!(false, "`update` doesn't check a predicate");
+					},
 					Err(e) => {
 						log_error!(
 							self.logger,
@@ -3497,6 +3500,98 @@ mod tests {
 			Arc::clone(&node.pending_bolt12_invoice_contexts),
 		);
 		(node, event_handler)
+	}
+
+	#[test]
+	fn fail_for_id_preserves_claimed_payments_and_rejects_outbound() {
+		let (node, handler) = test_node_and_event_handler(Config::default());
+		let hash = PaymentHash([8; 32]);
+		let secret = PaymentSecret([9; 32]);
+		let claimed = PaymentId([1; 32]);
+		let racing = PaymentId([2; 32]);
+		let outbound = PaymentId([3; 32]);
+		let pending = PaymentId([4; 32]);
+		for id in [claimed, racing, outbound, pending] {
+			let direction =
+				if id == outbound { PaymentDirection::Outbound } else { PaymentDirection::Inbound };
+			let kind = PaymentKind::Bolt11 {
+				hash,
+				preimage: None,
+				secret: Some(secret),
+				counterparty_skimmed_fee_msat: None,
+			};
+			let payment = PaymentDetails::new(
+				id,
+				kind,
+				Some(100_000),
+				None,
+				direction,
+				PaymentStatus::Pending,
+			);
+			node.runtime.block_on(node.payment_store.insert(payment)).unwrap();
+		}
+		let claim = |id| {
+			let event = LdkEvent::PaymentClaimed {
+				receiver_node_id: None,
+				payment_hash: hash,
+				amount_msat: 100_000,
+				purpose: PaymentPurpose::Bolt11InvoicePayment {
+					payment_preimage: Some(PaymentPreimage([7; 32])),
+					payment_secret: secret,
+				},
+				htlcs: Vec::new(),
+				sender_intended_total_msat: Some(100_000),
+				onion_fields: None,
+				payment_id: Some(id),
+			};
+			node.runtime.block_on(handler.handle_event(event)).unwrap();
+		};
+		// Exercise the public API without starting network or background tasks.
+		*node.is_running.write().expect("lock") = true;
+		let bolt11 = node.bolt11_payment();
+		// A caller that lost its claim response can still have the old id cached.
+		claim(claimed);
+		let late_cancel = bolt11.fail_for_id(claimed);
+		let outbound_cancel = bolt11.fail_for_id(outbound);
+		// Either writer may win the lock first. PaymentClaimed must win in storage.
+		let race_result = std::thread::scope(|scope| {
+			let barrier = Arc::new(std::sync::Barrier::new(2));
+			let start = Arc::clone(&barrier);
+			let cancel = scope.spawn(move || {
+				start.wait();
+				bolt11.fail_for_id(racing)
+			});
+			barrier.wait();
+			claim(racing);
+			cancel.join().unwrap()
+		});
+		let cancel = node.bolt11_payment().fail_for_id(pending);
+		let retry = node.bolt11_payment().fail_for_id(pending);
+		*node.is_running.write().expect("lock") = false;
+		let stored = node
+			.runtime
+			.block_on(crate::io::utils::read_n_objects::<PaymentDetails, _>(
+				&*node.kv_store,
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+				crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+				crate::config::PAYMENT_CACHE_WARMUP_COUNT,
+				Arc::clone(&node.logger),
+			))
+			.unwrap();
+		for (id, status) in [
+			(claimed, PaymentStatus::Succeeded),
+			(racing, PaymentStatus::Succeeded),
+			(outbound, PaymentStatus::Pending),
+			(pending, PaymentStatus::Failed),
+		] {
+			assert_eq!(stored.iter().find(|p| p.id == id).unwrap().status, status);
+			assert_eq!(node.payment(&id).unwrap().unwrap().status, status);
+		}
+		assert_eq!(late_cancel, Err(Error::InvalidPaymentId));
+		assert_eq!(outbound_cancel, Err(Error::InvalidPaymentId));
+		assert!(matches!(race_result, Ok(()) | Err(Error::InvalidPaymentId)));
+		assert_eq!(cancel, Ok(()));
+		assert_eq!(retry, Ok(()));
 	}
 
 	#[test]
